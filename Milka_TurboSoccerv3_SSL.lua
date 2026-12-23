@@ -919,7 +919,16 @@ function Turbo.driver(opts)
 		local kickIdx, kickTaker = nil, false
 		rawset(pred, "step", function(self, ctrl, ...)
 			local driving = D.on and world == view and ctrl ~= nil
-			if driving then
+			local forced
+			if D.override and world == view and ctrl ~= nil then
+				local ok, a = pcall(D.override, view)
+				if ok then forced = a else warn("[Milka] override: " .. tostring(a)) end
+				driving = false
+			end
+			if forced then
+				apply(ctrl, forced)
+				if quantize then pcall(quantize, ctrl) end
+			elseif driving then
 				local action = D.action
 
 				if D.kickoffs and D.brain and (D.brain.Name == "Nexto" or D.brain.Name == "Milka" or D.brain.Name == "DeadCar" or D.brain.Name == "SSL") then
@@ -941,6 +950,10 @@ function Turbo.driver(opts)
 			end
 			local r = table.pack(orig(self, ctrl, ...))
 			if driving and D.stats then pcall(onTick, view) end
+			if D.record and world == view then
+				local ok, e = pcall(D.record, view)
+				if not ok then warn("[Milka] record: " .. tostring(e)) end
+			end
 			return table.unpack(r, 1, r.n)
 		end)
 	end
@@ -957,7 +970,13 @@ function Turbo.driver(opts)
 				D.waitedTicks += 1
 				return
 			end
-			if driving then apply(self.car.controls, D.action) elseif D.assist and self == world then pcall(D.assist, self.car.controls, self) end
+			local forced
+			if D.override and self == world then
+				local ok, a = pcall(D.override, self)
+				if ok then forced = a end
+				driving = false
+			end
+			if forced then apply(self.car.controls, forced) elseif driving then apply(self.car.controls, D.action) elseif D.assist and self == world then pcall(D.assist, self.car.controls, self) end
 			local r = table.pack(origStep(self, ...))
 			if driving and D.stats then pcall(onTick, self) end
 			return table.unpack(r, 1, r.n)
@@ -1007,7 +1026,7 @@ function Turbo.driver(opts)
 	task.spawn(function()
 		while alive do
 			task.wait(0.25)
-			if (D.on or D.assistWanted) and os.clock() - checkedAt > 1 then
+			if (D.on or D.assistWanted or D.learnWanted) and os.clock() - checkedAt > 1 then
 				checkedAt = os.clock()
 
 				local stale = not world or world.tick == seenTick
@@ -2403,6 +2422,507 @@ function A.reset() dodge = nil end
 return A
 
 end
+MODULES['learning'] = function(...)
+
+return function(env)
+	local D, Window, Library, say = env.D, env.Window, env.Library, env.say
+	local Options, Toggles = Library.Options, Library.Toggles
+	local Http = game:GetService("HttpService")
+	local Players = game:GetService("Players")
+	local DIR = "Nightline/recordings"
+	if not isfolder(DIR) then makefolder(DIR) end
+
+	local L = {}
+	local alive = true
+
+	-- ========== outils ==========
+	local function clamp(x) return math.clamp(x, -1, 1) end
+	local function dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end
+	local function V(x, y, z) return vector.create(x, y, z) end
+	local function flip180(v) return V(-v.X, -v.Y, v.Z) end
+
+	local function stateOf(car)
+		local b = car.body
+		return {pos = b.pos, vel = b.vel, ang = b.angVel, fwd = b.fwd, up = b.up, ground = car.isOnGround}
+	end
+
+	local function rotated(s)
+		return {pos = flip180(s.pos), vel = flip180(s.vel), ang = flip180(s.ang), fwd = flip180(s.fwd), up = flip180(s.up), ground = s.ground}
+	end
+
+	-- Commandes d'une autre voiture : lues dans le jeu si possible, sinon devinées d'après son mouvement
+	local memory = setmetatable({}, {__mode = "k"})
+	local function inputsOf(car, tick)
+		local m = memory[car]
+		if not m then m = {jumpUntil = -1, pitch = 0, yaw = 0, ground = true, flipped = false, double = false, real = false} memory[car] = m end
+		local c = car.controls or car.lastControls or car.input
+		if type(c) == "table" then
+			local th, st, pi, ya, ro = c.throttle or 0, c.steer or 0, c.pitch or 0, c.yaw or 0, c.roll or 0
+			if th ~= 0 or st ~= 0 or pi ~= 0 or ya ~= 0 or ro ~= 0 or c.jump or c.boost or c.handbrake then m.real = true end
+			if m.real then
+				return {th, st, pi, ya, ro, c.jump and 1 or 0, c.boost and 1 or 0, c.handbrake and 1 or 0}, true
+			end
+		end
+		local b = car.body
+		local a = {0, 0, 0, 0, 0, 0, car.isBoosting and 1 or 0, (tonumber(car.handbrake) or 0) > 0.5 and 1 or 0}
+		if not m.tick_ or tick < m.tick_ then m.jumpUntil = -1 end
+		local speed = dot(b.vel, b.fwd)
+		if car.isOnGround then
+			a[1] = math.abs(speed) > 40 and math.sign(speed) or 0
+			local maxRate = math.clamp(3.2 - math.abs(speed) / 1000, 1.2, 3.2)
+			a[2] = clamp(dot(b.angVel, b.up) / maxRate * (speed < 0 and -1 or 1))
+		else
+			a[1] = a[7]
+			a[3] = clamp(-dot(b.angVel, b.right) / 4)
+			a[4] = clamp(dot(b.angVel, b.up) / 4)
+			a[5] = clamp(-dot(b.angVel, b.fwd) / 4)
+		end
+		if m.ground and not car.isOnGround and dot(b.vel, b.up) > 150 then m.jumpUntil, m.pitch, m.yaw = tick + 10, 0, 0 end
+		if (car.hasFlipped and not m.flipped) or (car.hasDoubleJumped and not m.double) then
+			m.jumpUntil, m.pitch, m.yaw = tick + 10, 0, 0
+			if car.hasFlipped then
+				local p, y = -dot(b.angVel, b.right), -dot(b.angVel, b.fwd)
+				local n = math.max(math.abs(p), math.abs(y), 0.01)
+				m.pitch, m.yaw = p / n, y / n
+			end
+		end
+		m.ground, m.flipped, m.double, m.tick_ = car.isOnGround, car.hasFlipped, car.hasDoubleJumped, tick
+		if tick <= m.jumpUntil then a[6], a[3], a[4], a[5] = 1, m.pitch, m.yaw, 0 end
+		return a, false
+	end
+
+	-- Suit un état cible en partant des commandes d'origine (corrige la dérive)
+	local function follow(me, target, u)
+		local a = table.clone(u)
+		local b = me.body
+		local err = target.pos - b.pos
+		if me.isOnGround and target.ground then
+			local ahead, side = dot(err, b.fwd), dot(err, b.right)
+			local speed = dot(b.vel, b.fwd)
+			if vector.magnitude(V(err.X, err.Y, 0)) > 500 then
+				local ang = math.atan2(side, ahead)
+				a[1], a[2], a[6] = 1, clamp(3 * ang), 0
+				a[7] = (math.abs(ang) < 0.3 and speed < 1800) and 1 or 0
+				a[8] = math.abs(ang) > 1.7 and 1 or 0
+				return a
+			end
+			local head = math.atan2(dot(target.fwd, b.right), dot(target.fwd, b.fwd))
+			a[2] = clamp(u[2] + 2 * head + 0.004 * side * (speed < 0 and -1 or 1))
+			local ds = dot(target.vel, target.fwd) - speed + 2 * ahead
+			if math.abs(ds) > 120 then a[1] = math.sign(ds) end
+			if ds > 500 then a[7] = 1 elseif ds < -200 then a[7] = 0 end
+		elseif not me.isOnGround and not target.ground and u[6] == 0 and not me.isFlipping then
+			local f = target.fwd
+			local ePitch = math.atan2(dot(f, b.up), dot(f, b.fwd))
+			local eYaw = math.atan2(dot(f, b.right), dot(f, b.fwd))
+			local eRoll = math.atan2(dot(target.up, b.right), dot(target.up, b.up))
+			a[3] = clamp(u[3] * 0.5 + 3 * ePitch + 0.7 * dot(b.angVel, b.right))
+			a[4] = clamp(u[4] * 0.5 + 3 * eYaw - 0.7 * dot(b.angVel, b.up))
+			a[5] = clamp(u[5] * 0.5 + 2.5 * eRoll + 0.5 * dot(b.angVel, b.fwd))
+		end
+		return a
+	end
+
+	-- ========== joueurs ==========
+	local touches, lastHit, seenMatch = {}, {}, nil
+
+	local function playerList(view)
+		local m, out = view.match, {}
+		if m ~= seenMatch then seenMatch, touches, lastHit = m, {}, {} end
+		for i, e in m.cars do
+			if e.car and not e.vacant then
+				table.insert(out, {i = i, e = e})
+				local h = e.car.ballHitTick
+				if lastHit[i] ~= nil and h ~= lastHit[i] then touches[i] = (touches[i] or 0) + 1 end
+				lastHit[i] = h
+			end
+		end
+		return out
+	end
+
+	local function scoreOf(m, i, e)
+		for _, src in {e, e.stats or false, m.stats and m.stats[i] or false, m.scores and m.scores[i] or false} do
+			if type(src) == "number" then return src end
+			if type(src) == "table" then
+				local s = src.score or src.Score or src.points
+				if type(s) == "number" then return s end
+			end
+		end
+		local p = e.player
+		if typeof(p) ~= "Instance" then p = e.userId and Players:GetPlayerByUserId(e.userId) end
+		if not p and e.name then p = Players:FindFirstChild(e.name) end
+		if p then
+			local ls = p:FindFirstChild("leaderstats")
+			local v = ls and (ls:FindFirstChild("Score") or ls:FindFirstChild("Points"))
+			if v then return v.Value end
+			return p:GetAttribute("Score")
+		end
+	end
+
+	-- ========== mirror bot ==========
+	local mirrorInfo = "Off"
+	local function chooseSource(view)
+		local m, idx = view.match, view.index
+		local me = m.cars[idx]
+		if not me then return end
+		local list = playerList(view)
+		local manual = tonumber((Options.MirrorTarget.Value or ""):match("%d+"))
+		local others, mates, foes = {}, {}, {}
+		for _, p in list do
+			if p.i ~= idx then
+				table.insert(others, p)
+				table.insert(p.e.team == me.team and mates or foes, p)
+				if p.i == manual then return p, "choix manuel" end
+			end
+		end
+		local size = math.max(#mates + 1, #foes)
+		if size <= 1 then return foes[1], "1v1, adversaire" end
+		if size == 2 then return mates[1], "2v2, ton mate" end
+		local best, bestScore
+		for _, p in others do
+			local s = scoreOf(m, p.i, p.e)
+			if s and (not bestScore or s > bestScore) then best, bestScore = p, s end
+		end
+		if best then return best, "meilleur score (" .. bestScore .. ")" end
+		for _, p in others do
+			local s = touches[p.i] or 0
+			if not bestScore or s > bestScore then best, bestScore = p, s end
+		end
+		return best, "score introuvable, le plus de touches"
+	end
+
+	local function mirrorStep(view)
+		if not view.isMatch then mirrorInfo = "Il faut être dans un match" return nil end
+		if view.match.phase ~= "play" then return nil end
+		local src, why = chooseSource(view)
+		local me = view.car
+		if not src or not me then mirrorInfo = "Personne à copier" return nil end
+		local u, real = inputsOf(src.e.car, view.tick)
+		mirrorInfo = ("Copie la voiture %d : %s\nCommandes : %s"):format(src.i, why, real and "lues dans le jeu" or "devinées (moins précis)")
+		local mine = view.match.cars[view.index]
+		if Toggles.MirrorFix.Value and src.e.team ~= mine.team then
+			return follow(me, rotated(stateOf(src.e.car)), u)
+		end
+		return u
+	end
+
+	-- ========== enregistrement ==========
+	-- Une image = 1 tick (120 par seconde)
+	local COLUMNS = {
+		"tick", "kickoff",
+		"o_px", "o_py", "o_pz", "o_vx", "o_vy", "o_vz", "o_ax", "o_ay", "o_az", "o_fx", "o_fy", "o_fz", "o_ux", "o_uy", "o_uz",
+		"o_boost", "o_ground", "o_flipped", "o_double", "o_demoed",
+		"throttle", "steer", "pitch", "yaw", "roll", "jump", "boost", "handbrake",
+		"ball_px", "ball_py", "ball_pz", "ball_vx", "ball_vy", "ball_vz", "ball_ax", "ball_ay", "ball_az",
+		"m_px", "m_py", "m_pz", "m_vx", "m_vy", "m_vz", "m_ax", "m_ay", "m_az", "m_fx", "m_fy", "m_fz", "m_ux", "m_uy", "m_uz",
+		"m_boost", "m_ground", "m_flipped", "m_double", "m_demoed", "pads",
+	}
+	local C = {}
+	for i, n in COLUMNS do C[n] = i end
+
+	local rec = nil
+	local recInfo = "Pas d'enregistrement"
+
+	local function r(x) return math.floor(x * 1000 + 0.5) / 1000 end
+	local function push(row, ...) for _, v in {...} do row[#row + 1] = r(v) end end
+	local function pushVec(row, v) push(row, v.X, v.Y, v.Z) end
+	local function pushCar(row, car)
+		local b = car.body
+		pushVec(row, b.pos) pushVec(row, b.vel) pushVec(row, b.angVel) pushVec(row, b.fwd) pushVec(row, b.up)
+		push(row, car.boost or 0, car.isOnGround and 1 or 0, car.hasFlipped and 1 or 0, car.hasDoubleJumped and 1 or 0, car.isDemoed and 1 or 0)
+	end
+
+	local refresh
+	local function save()
+		if not rec or #rec.frames < 240 or rec.savedCount == #rec.frames then return end
+		local ok, err = pcall(function()
+			writefile(rec.file, Http:JSONEncode({
+				format = "milka-rec-1", tickRate = 120, opponentTeam = rec.team, opponent = rec.name,
+				realInputs = rec.real, placeVersion = game.PlaceVersion, columns = COLUMNS, frames = rec.frames,
+			}))
+		end)
+		if ok then rec.savedCount = #rec.frames else warn("[Milka] sauvegarde : " .. tostring(err)) end
+		if ok and refresh then refresh() end
+	end
+
+	local function finishRec()
+		if not rec then return end
+		save()
+		if rec.savedCount then say("Enregistrement sauvegardé : " .. rec.file:match("[^/]+$")) end
+		rec = nil
+		recInfo = "Pas d'enregistrement"
+	end
+
+	local function recordStep(view)
+		if not Toggles.Record.Value or not view.isMatch then return end
+		local m = view.match
+		if rec and rec.match ~= m then task.spawn(finishRec) rec = nil end
+		if m.phase ~= "play" then
+			if rec and rec.inPlay then rec.inPlay = false task.spawn(save) end
+			return
+		end
+		local list = playerList(view)
+		local mine = m.cars[view.index]
+		if #list ~= 2 or not mine or not mine.car then recInfo = "En attente d'un 1v1" return end
+		local foe
+		for _, p in list do if p.i ~= view.index then foe = p end end
+		if not foe or foe.e.team == mine.team then return end
+		if not rec then
+			local name = tostring(foe.e.name or (foe.e.player and foe.e.player.Name) or "adversaire"):gsub("[^%w_%-]", "")
+			rec = {match = m, frames = {}, team = foe.e.team, name = name, real = false,
+				file = ("%s/%s_%s.json"):format(DIR, os.date("%Y-%m-%d_%H-%M-%S"), name)}
+		end
+		rec.inPlay, rec.seen = true, os.clock()
+		local tick = m.tick
+		-- le client peut recalculer des ticks passés : on garde la dernière version
+		while #rec.frames > 0 and rec.frames[#rec.frames][1] >= tick do
+			table.remove(rec.frames)
+			rec.savedCount = nil
+		end
+		local ball = m.ball.body
+		local u, real = inputsOf(foe.e.car, tick)
+		rec.real = rec.real or real
+		local row = {tick, (not m.kickoffHit and ball.pos.X == 0 and ball.pos.Y == 0) and 1 or 0}
+		pushCar(row, foe.e.car)
+		push(row, table.unpack(u))
+		pushVec(row, ball.pos) pushVec(row, ball.vel) pushVec(row, ball.angVel)
+		pushCar(row, mine.car)
+		local pads, bits = view.pads, {}
+		if pads and pads.pads then for i, p in pads.pads do bits[i] = p.isActive and "1" or "0" end end
+		row[#row + 1] = table.concat(bits)
+		table.insert(rec.frames, row)
+		recInfo = ("Enregistre %s : %d s\nCommandes : %s"):format(rec.name, #rec.frames // 120, rec.real and "lues dans le jeu" or "devinées")
+	end
+
+	-- ========== relecture ==========
+	local loaded, play = nil, nil
+	local playInfo = "Rien de chargé"
+
+	local function files()
+		local out = {}
+		for _, f in listfiles(DIR) do
+			local n = f:match("([^/\\]+)%.json$")
+			if n then table.insert(out, n) end
+		end
+		table.sort(out, function(a, b) return a > b end)
+		return out
+	end
+
+	local function load(name)
+		local data = Http:JSONDecode(readfile(DIR .. "/" .. name .. ".json"))
+		assert(data.format == "milka-rec-1" and #data.frames > 0, "fichier non reconnu")
+		local col = {}
+		for i, n in data.columns do col[n] = i end
+		assert(col.o_px == C.o_px and col.throttle == C.throttle, "colonnes différentes")
+		-- on découpe à chaque engagement et à chaque coupure (but)
+		local segs, prev = {}, nil
+		for i, f in data.frames do
+			if not prev or f[1] - prev[1] > 30 or (f[2] == 1 and prev[2] == 0) then table.insert(segs, i) end
+			prev = f
+		end
+		loaded = {frames = data.frames, segs = segs, team = data.opponentTeam, name = name}
+		playInfo = ("Chargé : %s\n%d s, %d séquences"):format(name, #data.frames // 120, #segs)
+	end
+
+	local function frameState(f, turn)
+		local i = C.o_px
+		local s = {pos = V(f[i], f[i + 1], f[i + 2]), vel = V(f[i + 3], f[i + 4], f[i + 5]), ang = V(f[i + 6], f[i + 7], f[i + 8]),
+			fwd = V(f[i + 9], f[i + 10], f[i + 11]), up = V(f[i + 12], f[i + 13], f[i + 14]), ground = f[C.o_ground] == 1}
+		if turn then return rotated(s) end
+		return s
+	end
+
+	local function stopPlay()
+		play = nil
+		task.defer(function() if Toggles.Replay.Value then Toggles.Replay:SetValue(false) end end)
+	end
+
+	local function replayStep(view)
+		if not loaded then return nil end
+		if view.isMatch and view.match.phase ~= "play" then
+			if play and play.sync then play.wait = true end
+			return nil
+		end
+		local me = view.car
+		if not me then return nil end
+		local myTeam = view.isMatch and view.team or 0
+		local turn = myTeam ~= loaded.team
+		local frames = loaded.frames
+		local kickoff = view.isMatch and not view.match.kickoffHit and view.ball.body.pos.X == 0 and view.ball.body.pos.Y == 0
+
+		if not play then
+			play = {i = 1, sync = view.isMatch and Toggles.ReplayKickoff.Value, wait = true, used = {}}
+		end
+
+		if play.wait then
+			if play.sync then
+				if not kickoff then playInfo = "En attente d'un engagement" return nil end
+				-- la séquence qui démarre le plus près de ma place
+				local best, bestD
+				for k, first in loaded.segs do
+					local f = frames[first]
+					if f[2] == 1 then
+						local d = vector.magnitude(frameState(f, turn).pos - me.body.pos) + (play.used[k] and 50 or 0)
+						if not bestD or d < bestD then best, bestD = k, d end
+					end
+				end
+				if not best then play.sync = false return nil end
+				play.used[best] = true
+				play.i, play.last = loaded.segs[best], (loaded.segs[best + 1] or #frames + 1) - 1
+				play.wait, play.start = false, view.tick
+			else
+				-- aller d'abord à la position de départ
+				play.since = play.since or view.tick
+				local s = frameState(frames[1], turn)
+				local dist = vector.magnitude(s.pos - me.body.pos)
+				if dist > 200 and view.tick - play.since < 720 then
+					playInfo = "Va vers le point de départ"
+					local goal = {pos = s.pos, vel = V(0, 0, 0), fwd = s.fwd, up = s.up, ground = true}
+					local a = follow(me, goal, {0, 0, 0, 0, 0, 0, 0, 0})
+					if dist <= 500 then
+						local err = s.pos - me.body.pos
+						a[1] = math.clamp(dot(err, me.body.fwd) / 200, -0.5, 0.5)
+						a[2] = clamp(dot(err, me.body.right) / 100) * math.sign(a[1])
+					end
+					return a
+				end
+				play.i, play.last, play.wait, play.start = 1, #frames, false, view.tick
+			end
+			play.first, play.t0 = play.i, frames[play.i][1]
+		end
+
+		local elapsed = view.tick - play.start
+		if elapsed < 0 then play.i, play.start, elapsed = play.first, view.tick, 0 end
+		local want = play.t0 + elapsed
+		while play.i < play.last and frames[play.i + 1][1] <= want do play.i += 1 end
+		local f = frames[play.i]
+		if play.i >= play.last and want > f[1] then
+			if play.sync then play.wait = true else playInfo = "Terminé" stopPlay() end
+			return nil
+		end
+		local u = table.create(8, 0)
+		for k = 1, 8 do u[k] = f[C.throttle + k - 1] end
+		playInfo = ("Rejoue %s : %d / %d s"):format(loaded.name, (play.i - play.first) // 120, (play.last - play.first) // 120)
+		if Toggles.ReplayFix.Value then return follow(me, frameState(f, turn), u) end
+		return u
+	end
+
+	-- ========== diagnostic ==========
+	local function dump()
+		local w = D.world()
+		if not (w and w.isMatch) then say("Lance d'abord un match, avec Record ou Mirror activé") return end
+		local lines, seen = {}, {}
+		local function walk(t, path, depth)
+			if seen[t] or #lines > 1500 then return end
+			seen[t] = true
+			for k, v in t do
+				local p = path .. "." .. tostring(k)
+				table.insert(lines, p .. " : " .. typeof(v) .. ((type(v) == "number" or type(v) == "boolean") and (" = " .. tostring(v)) or ""))
+				if type(v) == "table" and depth < 3 then walk(v, p, depth + 1) end
+			end
+		end
+		walk(w.match.cars, "cars", 1)
+		for k, v in w.match do table.insert(lines, "match." .. tostring(k) .. " : " .. typeof(v)) end
+		writefile("Nightline/debug_match.txt", table.concat(lines, "\n"))
+		say("Écrit : Nightline/debug_match.txt")
+	end
+
+	-- ========== interface ==========
+	local mirrorTab = Window:AddTab("Mirror", "copy")
+	local box = mirrorTab:AddGroupbox({Name = "Mirror bot", Side = "Left"})
+	box:AddLabel("1v1 : copie l'adversaire. 2v2 : ton mate. 3v3 et plus : le meilleur score.", true)
+	box:AddToggle("Mirror", {Text = "Mirror bot", Default = false}):AddKeyPicker("MirrorKey", {Default = "M", SyncToggleState = true, Mode = "Toggle", Text = "Mirror bot"})
+	box:AddDropdown("MirrorTarget", {Text = "Qui copier", Values = {"Auto", "Voiture 1", "Voiture 2", "Voiture 3", "Voiture 4", "Voiture 5", "Voiture 6", "Voiture 7", "Voiture 8"}, Default = "Auto", Multi = false})
+	box:AddToggle("MirrorFix", {Text = "Miroir de position (adversaire)", Default = true,
+		Tooltip = "Vise aussi la position symétrique de l'adversaire, pas seulement ses touches."})
+	local mirrorLabel = box:AddLabel("Off", true)
+
+	local tab = Window:AddTab("Learning", "graduation-cap")
+	local rbox = tab:AddGroupbox({Name = "Enregistrer (1v1)", Side = "Left"})
+	rbox:AddToggle("Record", {Text = "Enregistrer l'adversaire", Default = false,
+		Tooltip = "Laisse activé : un fichier par match, sauvegardé à chaque but et à la fin."})
+	local recLabel = rbox:AddLabel(recInfo, true)
+	rbox:AddButton({Text = "Terminer et sauvegarder", Func = function()
+		Toggles.Record:SetValue(false)
+	end})
+	rbox:AddButton({Text = "Diagnostic (fichier debug)", Func = function() local ok, e = pcall(dump) if not ok then say(tostring(e)) end end})
+
+	local lbox = tab:AddGroupbox({Name = "Rejouer", Side = "Right"})
+	lbox:AddDropdown("RecFile", {Text = "Enregistrements", Values = files(), Multi = false, AllowNull = true})
+	lbox:AddButton({Text = "Actualiser la liste", Func = function() refresh() end})
+	lbox:AddButton({Text = "Load", Func = function()
+		local name = Options.RecFile.Value
+		if not name then say("Choisis un enregistrement") return end
+		if Toggles.Replay.Value then Toggles.Replay:SetValue(false) end
+		local ok, e = pcall(load, name)
+		if ok then say("Chargé : " .. name) else say("Impossible de charger : " .. tostring(e)) end
+	end})
+	lbox:AddToggle("Replay", {Text = "Rejouer", Default = false})
+	lbox:AddToggle("ReplayKickoff", {Text = "Synchroniser sur les engagements", Default = true,
+		Tooltip = "En match : attend un engagement et joue la séquence qui part de ta place."})
+	lbox:AddToggle("ReplayFix", {Text = "Corriger la trajectoire", Default = true,
+		Tooltip = "Compare ta position à l'enregistrement et corrige la dérive."})
+	local playLabel = lbox:AddLabel(playInfo, true)
+
+	refresh = function() pcall(function() Options.RecFile:SetValues(files()) end) end
+
+	-- ========== branchement ==========
+	local function need()
+		env.setWanted(Toggles.Mirror.Value or Toggles.Record.Value or Toggles.Replay.Value)
+	end
+
+	local function off(name) if Toggles[name].Value then Toggles[name]:SetValue(false) end end
+
+	local function setOverride(fn)
+		D.override = fn
+		if not fn and D.world() then
+			pcall(function()
+				local c = D.world().car.controls
+				if c then c.throttle, c.steer, c.pitch, c.yaw, c.roll, c.jump, c.boost, c.handbrake = 0, 0, 0, 0, 0, false, false, false end
+			end)
+		end
+	end
+
+	Toggles.Mirror:OnChanged(function(v)
+		if v then off("AIDrive") off("Replay") setOverride(mirrorStep)
+		elseif D.override == mirrorStep then setOverride(nil) mirrorInfo = "Off" end
+		need()
+	end)
+	Toggles.Replay:OnChanged(function(v)
+		if v then
+			if not loaded then say("Charge d'abord un enregistrement avec Load") task.defer(function() Toggles.Replay:SetValue(false) end) return end
+			off("AIDrive") off("Mirror") play = nil setOverride(replayStep)
+		elseif D.override == replayStep then setOverride(nil) play = nil end
+		need()
+	end)
+	Toggles.Record:OnChanged(function(v)
+		if v then D.record = recordStep else D.record = nil task.spawn(finishRec) end
+		need()
+	end)
+	Toggles.AIDrive:OnChanged(function(v) if v then off("Mirror") off("Replay") end end)
+
+	task.spawn(function()
+		while alive do
+			task.wait(0.3)
+			-- plus de ticks depuis 10 s : le match est fini
+			if rec and os.clock() - rec.seen > 10 then finishRec() end
+			mirrorLabel:SetText(Toggles.Mirror.Value and mirrorInfo or "Off")
+			recLabel:SetText(recInfo)
+			playLabel:SetText(playInfo)
+		end
+	end)
+
+	function L.destroy()
+		alive = false
+		D.override, D.record = nil, nil
+		finishRec()
+	end
+
+	return L
+end
+
+end
+
 MODULES['ssl'] = function(...)
 
 -- SSL = Nexto, plus three scripted mechanics taken over only when their conditions are met.
@@ -3178,10 +3698,16 @@ function App.unload()
 	if landing then pcall(function() landing:Remove() end) end
 	D.assist, D.assistWanted = nil, false
 	for _, l in lines do pcall(function() l:Remove() end) end
+	if App.learning then pcall(App.learning.destroy) end
 	pcall(D.destroy)
 	if getgenv().NightlineResearch == App then getgenv().NightlineResearch = nil end
 end
 Library:OnUnload(App.unload)
+
+App.learning = module("learning")()({D = D, Window = Window, Library = Library, say = say, setWanted = function(v)
+	D.learnWanted = v
+	if v and not D.world() then task.spawn(function() pcall(D.attach) end) end
+end})
 
 say("Ready. Enter a supported physics world and press F to let the AI drive.")
 
