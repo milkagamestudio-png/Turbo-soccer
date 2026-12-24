@@ -2235,88 +2235,122 @@ end
 end
 MODULES['milkav2'] = function(...)
 
--- MilkaV2: Nexto plays from 0 to 70 boost. Above 70, Milka plays and tries an aerial when it has the ball.
+-- MilkaV2: Nexto plays everything, except wall aerials:
+-- push the ball into a side wall, drive up, jump off, then Milka carries it toward the goal.
 return function(Nexto, Milka)
 	local V2 = {Name = "MilkaV2", tickSkip = 8}
 
 	-- settings you can tune
-	local MIN_BOOST = 70    -- Milka takes over above this boost
-	local BALL_DIST = 500   -- "has the ball": max flat distance
-	local BALL_MAX_Z = 700  -- and max ball height
-	local COOLDOWN = 240    -- ticks between two takeoff attempts (120 = 1 s)
+	local MIN_BOOST = 70    -- boost needed to start the move
+	local WALL_ZONE = 2900  -- ball this far to the side: push it into the wall
+	local JUMP_DIST = 700   -- jump off the wall when the ball is this close
+	local MIN_HEIGHT = 200  -- car height needed before jumping off
 
-	local flying = false    -- true while Milka has the car
-	local jumpAt, nextTry, calls = nil, 0, 0
+	local state, since, calls = nil, 0, 0 -- nil (Nexto), "push", "climb", "jump", "air"
 
-	Milka.boostBelow = 0    -- no Milka boost detours
+	Milka.boostBelow = 0
 
 	function V2.reset()
-		flying, jumpAt, nextTry, calls = false, nil, 0, 0
+		state, since, calls = nil, 0, 0
 		V2.tickSkip = 8
 		Milka.reset()
 	end
 
-	-- used by the lessons: never cut a takeoff or an aerial
-	function V2.busy() return flying or jumpAt ~= nil end
+	-- used by the lessons: never cut the move
+	function V2.busy() return state ~= nil end
 
-	-- angle to the ball if the car has it (close and in front), else nil
-	local function ballAngle(car, ball)
-		local b, bp = car.body, ball.pos
-		if bp.Z > BALL_MAX_Z or (bp.X == 0 and bp.Y == 0) then return nil end -- too high, or kickoff
-		local d = bp - b.pos
-		if math.sqrt(d.X * d.X + d.Y * d.Y) > BALL_DIST then return nil end
+	local function drive(car, target)
+		local b = car.body
+		local d = target - b.pos
 		local angle = math.atan2(d:Dot(b.right), d:Dot(b.fwd))
-		return math.abs(angle) < 0.35 and angle or nil
+		local steer = math.clamp(3 * angle, -1, 1)
+		local slide = (math.abs(angle) > 1.9 and b.vel.Magnitude > 400) and 1 or 0
+		return {1, steer, 0, steer, 0, 0, 0, slide} -- no boost: it is kept for the flight
 	end
 
-	-- jump, pitch up, boost, then double jump. Returns nil once it is over.
-	local function takeoff(t, steer)
-		if t < 24 then return {1, steer, t > 8 and 1 or 0, 0, 0, 1, 1, 0} end
-		if t < 30 then return {1, 0, 0, 0, 0, 0, 1, 0} end
-		if t < 34 then return {1, 0, 0, 0, 0, 1, 1, 0} end
+	-- chooses the current step of the move
+	local function update(car, ball, m, tick)
+		local b, bp = car.body, ball.pos
+		local p = b.pos
+		local side = bp.X >= 0 and 1 or -1
+		local dx, dy = bp.X - p.X, bp.Y - p.Y
+		local flat = math.sqrt(dx * dx + dy * dy)
+		local floor = car.isOnGround and b.up.Z > 0.7
+		local wall = car.isOnGround and b.up.Z < 0.5 and b.up.Z > -0.5
+		local boost = car.boost or 0
+
+		if car.isDemoed or (Nexto.tuning and Nexto.tuning.aerials == false) then return nil end
+
+		if state == "air" then
+			if car.isOnGround and tick - since > 30 then return nil end -- landed
+			return "air"
+		end
+		if state == "jump" then
+			return tick - since < 16 and "jump" or "air"
+		end
+
+		-- on the ground or the wall: give up if the chance is gone
+		local y = bp.Y * m -- positive = opponent half
+		if y < -2500 or ball.vel.Y * m < -900 then return nil end -- defend: Nexto
+		if (p.Y - bp.Y) * m > 400 then return nil end -- wrong side of the ball
+		if state and tick - since > 600 then return nil end -- 5 seconds without success
+
+		if wall and p.Z > MIN_HEIGHT and bp.Z > 250 and (bp - p).Magnitude < JUMP_DIST
+			and (p.Y - bp.Y) * m < 200 and (state == "climb" or boost > MIN_BOOST) then
+			return "jump"
+		end
+		if state == "climb" then
+			return (math.abs(bp.X) > 3000 and flat < 2500) and "climb" or nil
+		end
+		-- the ball is going up the wall
+		if math.abs(bp.X) > 3600 and bp.Z > 200 and flat < 2000 and (state == "push" or boost > MIN_BOOST) then
+			return "climb"
+		end
+		-- the ball is low near a side wall and the car is on the inside, behind it
+		if floor and boost > MIN_BOOST and math.abs(bp.X) > WALL_ZONE and bp.Z < 300 and y < 3500
+			and p.X * side < bp.X * side and (p.Y - bp.Y) * m < 100 and flat < 1500 then
+			return "push"
+		end
 		return nil
 	end
 
 	function V2.decide(w, prev, invert, beta, pause)
 		local car, ball = w.car, w.ball.body
+		local m = invert and -1 or 1
 		calls += 1
 		local tick = w.tick or calls * 4
-		if car.isDemoed then flying, jumpAt = false, nil end
 
-		-- the player changes only on the ground: an aerial or a flip is never cut
-		if car.isOnGround and not jumpAt then
-			flying = not car.isDemoed and (car.boost or 0) > MIN_BOOST
+		local nextState = update(car, ball, m, tick)
+		if nextState ~= state and nextState ~= nil then since = tick end
+		state = nextState
+
+		if state == nil then
+			V2.tickSkip = 8
+			local r = Nexto.decide(w, prev, invert, beta, pause)
+			Milka.remember(r.action)
+			r.source = "Nexto"
+			return r
 		end
-
-		-- new aerial attempt: flat ground, enough boost, ball at the front
-		local allowed = not Nexto.tuning or Nexto.tuning.aerials ~= false
-		if allowed and not jumpAt and flying and car.isOnGround and car.body.up.Z > 0.7
-			and tick >= nextTry and ballAngle(car, ball) then
-			jumpAt, nextTry = tick, tick + COOLDOWN
-		end
-
-		if jumpAt then
-			local angle = ballAngle(car, ball) or 0
-			local a = takeoff(tick - jumpAt, math.clamp(3 * angle, -1, 1))
-			if a and tick >= jumpAt then
-				V2.tickSkip = 4
-				Milka.remember(a)
-				return {action = a, index = 1, confidence = 1, entities = 0, source = "takeoff"}
-			end
-			jumpAt = nil
-		end
-
-		if flying then
+		if state == "air" then
 			V2.tickSkip = 6
 			local r = Milka.decide(w, prev, invert, beta, pause)
 			r.source = "Milka"
 			return r
 		end
-		V2.tickSkip = 8
-		local r = Nexto.decide(w, prev, invert, beta, pause)
-		Milka.remember(r.action) -- so Milka knows the last controls when it takes over
-		r.source = "Nexto"
-		return r
+
+		V2.tickSkip = 4
+		local a
+		if state == "push" then
+			-- hit it from the inside and slightly behind, so it rolls up toward the goal
+			local side = ball.pos.X >= 0 and 1 or -1
+			a = drive(car, ball.pos + Vector3.new(-side * 110, -60 * m, 0))
+		elseif state == "climb" then
+			a = drive(car, ball.pos + ball.vel * 0.2)
+		else
+			a = {1, 0, 0, 0, 0, 1, 1, 0} -- jump off the wall
+		end
+		Milka.remember(a)
+		return {action = a, index = 1, confidence = 1, entities = 0, source = state}
 	end
 
 	return V2
@@ -3376,7 +3410,7 @@ drive:AddLabel("Pick an AI and let it drive in a supported physics world.", true
 local driveToggle = drive:AddToggle("AIDrive", {Text = "Let the AI drive", Default = false})
 drive:AddLabel("Shortcut"):AddKeyPicker("AIDriveKey", {Default = "F", Mode = "Toggle", SyncToggleState = true, Text = "Let the AI drive"})
 drive:AddDropdown("Brain", {Text = "AI", Values = BRAIN_NAMES, Default = "Milka", Multi = false,
-	Tooltip = "Immortal: Nexto on the ground plus an aerial pilot. Student adds lessons. Milka: neural bot. MilkaV2: Nexto up to 70 boost, then Milka with aerial attempts. Nexto and Ripple: Rocket League bots."})
+	Tooltip = "Immortal: Nexto on the ground plus an aerial pilot. Student adds lessons. Milka: neural bot. MilkaV2: Nexto, plus wall-to-goal aerials from 70 boost. Nexto and Ripple: Rocket League bots."})
 drive:AddSlider("Randomness", {Text = "Randomness", Default = 0, Min = 0, Max = 90, Rounding = 0, Suffix = "%",
 	Tooltip = "0% always picks the action the AI likes best, like in its matches. Higher adds variety."})
 drive:AddDropdown("Side", {Text = "Attack", Values = {"Orange goal (normal)", "Blue goal"}, Default = "Orange goal (normal)", Multi = false})
